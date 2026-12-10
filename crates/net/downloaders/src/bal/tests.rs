@@ -1,0 +1,327 @@
+use super::*;
+use alloy_consensus::Header;
+use alloy_primitives::Bytes;
+use reth_concurrency::_async::{spawn, time::timeout};
+use reth_eth_wire_types::BlockAccessLists;
+use reth_network_p2p::{
+    block_access_lists::client::BalRequirement,
+    download::DownloadClient,
+    error::{PeerRequestResult, RequestError},
+    priority::Priority,
+};
+use reth_network_peers::{PeerId, WithPeerId};
+use reth_provider::{
+    providers::RocksDBProvider, test_utils::MockEthProvider, InMemoryBalStore, RocksDBBalStore,
+};
+use reth_storage_api::{errors::db::DatabaseError, BalStore};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+};
+use tokio::sync::{mpsc, oneshot};
+
+type Response = PeerRequestResult<BlockAccessLists>;
+type Request = (Vec<B256>, oneshot::Sender<Response>);
+
+#[derive(Debug)]
+struct Client {
+    requests: mpsc::UnboundedSender<Request>,
+    penalties: Arc<AtomicUsize>,
+}
+
+impl DownloadClient for Client {
+    fn report_bad_message(&self, _: PeerId) {
+        self.penalties.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn num_connected_peers(&self) -> usize {
+        1
+    }
+}
+
+impl BlockAccessListsClient for Client {
+    type Output = Pin<Box<dyn Future<Output = Response> + Send + Sync>>;
+
+    fn get_block_access_lists_with_priority_and_requirement(
+        &self,
+        hashes: Vec<B256>,
+        priority: Priority,
+        requirement: BalRequirement,
+    ) -> Self::Output {
+        assert_eq!(requirement, BalRequirement::Optional);
+        assert_eq!(priority, Priority::Normal);
+        let (tx, rx) = oneshot::channel();
+        self.requests.send((hashes, tx)).unwrap();
+        Box::pin(async move { rx.await.unwrap() })
+    }
+}
+
+fn setup(
+    tip: u64,
+    activation: u64,
+    distance: u64,
+    store: impl BalStore,
+) -> (BalBackfill<MockEthProvider, Client>, mpsc::UnboundedReceiver<Request>) {
+    let provider = MockEthProvider::default();
+    let mut parent_hash = B256::ZERO;
+    for number in 0..=tip {
+        let header = Header {
+            number,
+            parent_hash,
+            block_access_list_hash: (number >= activation).then(|| raw().hash()),
+            ..Default::default()
+        };
+        parent_hash = header.hash_slow();
+        provider.add_header(parent_hash, header);
+    }
+    let (requests, rx) = mpsc::unbounded_channel();
+    let client = Client { requests, penalties: Arc::default() };
+    (BalBackfill::new(provider, BalStoreHandle::new(store), client, distance), rx)
+}
+
+fn raw() -> RawBal {
+    RawBal::new(Bytes::from_static(&[0xc0]))
+}
+
+fn reply(tx: oneshot::Sender<Response>, values: Vec<Option<Bytes>>) {
+    tx.send(Ok(WithPeerId::new(PeerId::default(), BlockAccessLists(values)))).unwrap();
+}
+
+async fn request(rx: &mut mpsc::UnboundedReceiver<Request>) -> Request {
+    timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()
+}
+
+fn hashes(provider: &MockEthProvider, numbers: impl IntoIterator<Item = u64>) -> Vec<B256> {
+    numbers.into_iter().map(|number| provider.block_hash(number).unwrap().unwrap()).collect()
+}
+
+async fn run_pass(
+    mut backfill: BalBackfill<MockEthProvider, Client>,
+) -> (BalBackfill<MockEthProvider, Client>, ProviderResult<()>) {
+    let result = backfill.backfill().await;
+    (backfill, result)
+}
+
+#[reth_concurrency::test]
+async fn skips_a_head_without_a_commitment() {
+    let (mut backfill, mut rx) = setup(8, 9, 8, InMemoryBalStore::default());
+    backfill.backfill().await.unwrap();
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    assert_eq!(backfill.covered_head, None);
+}
+
+#[reth_concurrency::test]
+async fn fills_and_persists_only_missing_bals_in_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || RocksDBProvider::builder(dir.path()).with_default_tables().build().unwrap();
+    let store = RocksDBBalStore::new(open());
+    let (backfill, mut rx) = setup(12, 1, 3, store);
+    let expected = hashes(&backfill.provider, [12, 10, 9]);
+    let hit = backfill.provider.sealed_header(11).unwrap().unwrap().num_hash();
+    backfill.store.insert(hit, raw()).unwrap();
+    backfill.store.flush(&[hit]).unwrap();
+
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, expected);
+    reply(tx, vec![Some(raw().into_raw()); expected.len()]);
+    let (mut backfill, result) = task.await.unwrap();
+    result.unwrap();
+
+    // A regular engine write for the next head should require no new BAL download.
+    let header = Header {
+        number: 13,
+        parent_hash: expected[0],
+        block_access_list_hash: Some(raw().hash()),
+        ..Default::default()
+    };
+    let head = BlockNumHash::new(13, header.hash_slow());
+    backfill.provider.add_header(head.hash, header);
+    backfill.store.insert(head, raw()).unwrap();
+    backfill.store.flush(&[head]).unwrap();
+    backfill.backfill().await.unwrap();
+    assert_eq!(backfill.covered_head, Some(head));
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+    let excluded = hashes(&backfill.provider, [8])[0];
+    drop(backfill);
+    let reopened = RocksDBBalStore::new(open());
+    assert_eq!(reopened.get_by_hashes(&expected).unwrap(), vec![Some(raw().into_raw()); 3]);
+    assert_eq!(reopened.get_by_hash(excluded).unwrap(), None);
+}
+
+#[reth_concurrency::test]
+async fn stops_before_activation_even_across_batches() {
+    let (backfill, mut rx) = setup(40, 21, 40, InMemoryBalStore::default());
+    let expected = hashes(&backfill.provider, (21..=40).rev());
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, expected[..16]);
+    reply(tx, vec![Some(raw().into_raw()); 16]);
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, expected[16..]);
+    reply(tx, vec![Some(raw().into_raw()); 4]);
+    let (_backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+}
+
+#[reth_concurrency::test]
+async fn retries_unavailable_invalid_and_truncated_entries() {
+    let (backfill, mut rx) = setup(4, 1, 3, InMemoryBalStore::default());
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    tx.send(Err(RequestError::UnsupportedCapability)).unwrap();
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.covered_head, None);
+
+    let task = spawn(run_pass(backfill));
+    let (retry, tx) = request(&mut rx).await;
+    assert_eq!(retry, requested);
+    reply(tx, vec![Some(raw().into_raw()), None, Some(Bytes::from_static(&[0xc1, 0x80]))]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.client.penalties.load(Ordering::Relaxed), 1);
+    assert_eq!(backfill.covered_head, None);
+    assert_eq!(
+        backfill.store.get_by_hashes(&requested).unwrap(),
+        vec![Some(raw().into_raw()), None, None, None]
+    );
+
+    let task = spawn(run_pass(backfill));
+    let (retry, tx) = request(&mut rx).await;
+    assert_eq!(retry, requested[1..]);
+    reply(tx, vec![Some(raw().into_raw()); 3]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert!(backfill.covered_head.is_some());
+}
+
+#[reth_concurrency::test]
+async fn drops_reorged_and_expired_results() {
+    let (backfill, mut rx) = setup(3, 1, 2, InMemoryBalStore::default());
+    let provider = backfill.provider.clone();
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    provider.headers.lock().remove(&requested[0]);
+    let replacement = Header {
+        number: 3,
+        parent_hash: requested[1],
+        block_access_list_hash: Some(raw().hash()),
+        extra_data: Bytes::from_static(b"reorg"),
+        ..Default::default()
+    };
+    let parent_hash = replacement.hash_slow();
+    provider.add_header(parent_hash, replacement);
+    let new_tip = Header {
+        number: 4,
+        parent_hash,
+        block_access_list_hash: Some(raw().hash()),
+        ..Default::default()
+    };
+    provider.add_header(new_tip.hash_slow(), new_tip);
+    reply(tx, vec![Some(raw().into_raw()); 3]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.covered_head, None);
+    assert_eq!(
+        backfill.store.get_by_hashes(&requested).unwrap(),
+        vec![None, Some(raw().into_raw()), None]
+    );
+}
+
+#[reth_concurrency::test]
+async fn rejects_oversized_responses() {
+    let (backfill, mut rx) = setup(1, 1, 1, InMemoryBalStore::default());
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    reply(tx, vec![Some(raw().into_raw()); 2]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.client.penalties.load(Ordering::Relaxed), 1);
+    assert_eq!(backfill.store.get_by_hash(requested[0]).unwrap(), None);
+    assert_eq!(backfill.covered_head, None);
+}
+
+#[reth_concurrency::test]
+async fn bounds_in_flight_batches() {
+    let tip = BATCH_SIZE * MAX_IN_FLIGHT as u64 + 1;
+    let (backfill, mut rx) = setup(tip, 1, tip - 1, InMemoryBalStore::default());
+    let task = spawn(run_pass(backfill));
+    let mut in_flight = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT {
+        let (hashes, tx) = request(&mut rx).await;
+        assert_eq!(hashes.len() as u64, BATCH_SIZE);
+        in_flight.push(tx);
+    }
+    assert!(timeout(Duration::from_millis(25), rx.recv()).await.is_err());
+    reply(in_flight.pop().unwrap(), vec![Some(raw().into_raw()); BATCH_SIZE as usize]);
+    let (hashes, tx) = request(&mut rx).await;
+    assert_eq!(hashes.len(), 1);
+    reply(tx, vec![Some(raw().into_raw())]);
+    for tx in in_flight {
+        reply(tx, vec![Some(raw().into_raw()); BATCH_SIZE as usize]);
+    }
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert!(backfill.covered_head.is_some());
+}
+
+#[derive(Default)]
+struct FailingFlush {
+    store: InMemoryBalStore,
+    fail: AtomicBool,
+    flush_retried: Arc<AtomicBool>,
+}
+
+impl BalStore for FailingFlush {
+    fn insert(&self, block: BlockNumHash, bal: RawBal) -> ProviderResult<()> {
+        self.store.insert(block, bal)?;
+        self.fail.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn flush(&self, blocks: &[BlockNumHash]) -> ProviderResult<()> {
+        if self.fail.swap(false, Ordering::Relaxed) {
+            return Err(ProviderError::Database(DatabaseError::Other("flush failed".into())));
+        }
+        if self.store.get_by_hash(blocks[0].hash)?.is_some() {
+            self.flush_retried.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn prune(&self, tip: u64) -> ProviderResult<usize> {
+        self.store.prune(tip)
+    }
+
+    fn get_by_hashes(&self, hashes: &[B256]) -> ProviderResult<Vec<Option<Bytes>>> {
+        self.store.get_by_hashes(hashes)
+    }
+}
+
+#[reth_concurrency::test]
+async fn retries_failed_flush_without_redownloading() {
+    let store = FailingFlush::default();
+    let flush_retried = store.flush_retried.clone();
+    let (backfill, mut rx) = setup(1, 1, 1, store);
+    let task = spawn(run_pass(backfill));
+    let (_, tx) = request(&mut rx).await;
+    reply(tx, vec![Some(raw().into_raw())]);
+    let (mut backfill, result) = task.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(ProviderError::Database(DatabaseError::Other(message))) if message == "flush failed"
+    ));
+    assert_eq!(backfill.covered_head, None);
+
+    backfill.backfill().await.unwrap();
+    assert!(flush_retried.load(Ordering::Relaxed));
+    assert!(backfill.covered_head.is_some());
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+}
