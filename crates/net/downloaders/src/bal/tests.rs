@@ -180,7 +180,7 @@ fn rejects_a_header_range_from_a_different_fork() {
     append_headers(&backfill.provider, 2..=3, 2);
 
     let mut boundary = None;
-    let err = backfill.missing(0..=3, Some(head), &mut boundary).unwrap_err();
+    let err = backfill.scan(0..=3, Some(head), &mut boundary).unwrap_err();
     assert!(
         matches!(
             &err,

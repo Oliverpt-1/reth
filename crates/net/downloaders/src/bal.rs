@@ -114,7 +114,7 @@ where
         let batches = iter::from_fn(|| {
             let end = upper?;
             let lower = end.saturating_sub(BATCH_SIZE - 1).max(start);
-            let result = self.missing(lower..=end, first_header.take(), &mut boundary);
+            let result = self.scan(lower..=end, first_header.take(), &mut boundary);
             upper = (lower > start && boundary.is_none_or(|block| block.number < lower))
                 .then(|| lower - 1);
             Some(result)
@@ -151,7 +151,7 @@ where
         }
     }
 
-    fn missing(
+    fn scan(
         &self,
         range: RangeInclusive<u64>,
         head: Option<SealedHeader<P::Header>>,
@@ -188,27 +188,33 @@ where
             }
             expected -= 1;
         }
-        if candidates.is_empty() {
-            return Ok(candidates);
-        }
+        Ok(candidates)
+    }
 
+    async fn download(&self, mut candidates: Vec<(BlockNumHash, B256)>) -> ProviderResult<bool> {
+        if candidates.is_empty() {
+            return Ok(true);
+        }
         if self.retry_flush {
             let blocks = candidates.iter().map(|(block, _)| *block).collect::<Vec<_>>();
             self.store.flush(&blocks)?;
         }
-        let hashes = candidates.iter().map(|(block, _)| block.hash).collect::<Vec<_>>();
-        let mut stored = self.store.get_by_hashes(&hashes)?.into_iter();
-        candidates.retain(|_| stored.next().flatten().is_none());
-        self.metrics.skipped.increment((hashes.len() - candidates.len()) as u64);
-        Ok(candidates)
-    }
 
-    async fn download(&self, candidates: Vec<(BlockNumHash, B256)>) -> ProviderResult<bool> {
-        if candidates.is_empty() {
-            return Ok(true);
+        let mut hashes = candidates.iter().map(|(block, _)| block.hash).collect::<Vec<_>>();
+        {
+            let mut stored = self.store.get_by_hashes(&hashes)?.into_iter();
+            candidates.retain(|_| stored.next().flatten().is_none());
         }
+        if candidates.len() < hashes.len() {
+            self.metrics.skipped.increment((hashes.len() - candidates.len()) as u64);
+            if candidates.is_empty() {
+                return Ok(true);
+            }
+            hashes.clear();
+            hashes.extend(candidates.iter().map(|(block, _)| block.hash));
+        }
+
         self.metrics.requested.increment(candidates.len() as u64);
-        let hashes = candidates.iter().map(|(block, _)| block.hash).collect();
         // Hold the slot while the fetcher queues the request and enforces its peer timeout.
         let (peer, response) = match self.client.get_block_access_lists(hashes).await {
             Ok(response) => response.split(),
