@@ -1,15 +1,16 @@
 //! Best-effort backfill of recent canonical block access lists.
 
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockNumHash;
+use alloy_eips::{BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::B256;
 use futures::{future, stream, StreamExt, TryStreamExt};
 use reth_concurrency::_async::time::sleep;
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_p2p::block_access_lists::client::BlockAccessListsClient;
+use reth_primitives_traits::SealedHeader;
 use reth_storage_api::{
-    errors::provider::{ProviderError, ProviderResult},
-    BalStoreHandle, BlockHashReader, BlockNumReader, HeaderProvider, RawBal,
+    errors::provider::{ConsistentViewError, ProviderError, ProviderResult},
+    BalStoreHandle, BlockReaderIdExt, RawBal,
 };
 use std::{iter, ops::RangeInclusive, time::Duration};
 use tracing::{debug, error};
@@ -36,7 +37,7 @@ pub struct BalBackfill<P, C> {
 
 impl<P, C> BalBackfill<P, C>
 where
-    P: HeaderProvider + BlockHashReader + BlockNumReader + Sync,
+    P: BlockReaderIdExt,
     C: BlockAccessListsClient,
 {
     /// Creates a worker. The distance must already be capped by the store's persisted retention.
@@ -71,23 +72,26 @@ where
     }
 
     async fn fill_window(&mut self) -> ProviderResult<()> {
-        let tip = self.provider.chain_info()?;
-        let Some(head) = self.provider.sealed_header_by_hash(tip.best_hash)? else { return Ok(()) };
+        if let Some(known) = self.covered_head.or(self.activation_boundary) {
+            let tip = self.provider.chain_info()?;
+            if known == BlockNumHash::new(tip.best_number, tip.best_hash) {
+                return Ok(());
+            }
+        }
+        let Some(head) = self.provider.sealed_header_by_number_or_tag(BlockNumberOrTag::Latest)?
+        else {
+            return Ok(());
+        };
+        let head_id = head.num_hash();
         if head.block_access_list_hash().is_none() {
             self.covered_head = None;
-            self.activation_boundary = Some(head.num_hash());
-            return Ok(());
-        }
-        if self.covered_head == Some(head.num_hash()) {
+            self.activation_boundary = Some(head_id);
             return Ok(());
         }
 
-        let mut start = head.number().saturating_sub(self.distance);
+        let mut start = head_id.number.saturating_sub(self.distance);
         if let Some(covered) = self.covered_head {
-            if covered.number >= start &&
-                covered.number < head.number() &&
-                self.provider.block_hash(covered.number)? == Some(covered.hash)
-            {
+            if covered.number >= start && self.is_canonical_predecessor(covered, &head)? {
                 start = covered.number + 1;
             } else {
                 self.covered_head = None;
@@ -98,20 +102,19 @@ where
         if let Some(cached) = boundary &&
             cached.number >= start
         {
-            if cached.number < head.number() &&
-                self.provider.block_hash(cached.number)? == Some(cached.hash)
-            {
+            if self.is_canonical_predecessor(cached, &head)? {
                 start = cached.number + 1;
             } else {
                 boundary = None;
             }
         }
 
-        let mut upper = Some(head.number());
+        let mut upper = Some(head_id.number);
+        let mut first_header = Some(head);
         let batches = iter::from_fn(|| {
             let end = upper?;
             let lower = end.saturating_sub(BATCH_SIZE - 1).max(start);
-            let result = self.missing(lower..=end, &mut boundary);
+            let result = self.missing(lower..=end, first_header.take(), &mut boundary);
             upper = (lower > start && boundary.is_none_or(|block| block.number < lower))
                 .then(|| lower - 1);
             Some(result)
@@ -124,22 +127,52 @@ where
             .await;
         self.activation_boundary = boundary;
 
-        if complete? && self.provider.block_hash(head.number())? == Some(head.hash()) {
-            self.covered_head = Some(head.num_hash());
+        if complete? {
+            let tip = self.provider.chain_info()?;
+            if head_id == BlockNumHash::new(tip.best_number, tip.best_hash) ||
+                (tip.best_number > head_id.number &&
+                    self.provider.block_hash(head_id.number)? == Some(head_id.hash))
+            {
+                self.covered_head = Some(head_id);
+            }
         }
         Ok(())
+    }
+
+    fn is_canonical_predecessor(
+        &self,
+        block: BlockNumHash,
+        head: &SealedHeader<P::Header>,
+    ) -> ProviderResult<bool> {
+        match head.number().checked_sub(block.number) {
+            Some(1) => Ok(block.hash == head.parent_hash()),
+            Some(2..) => Ok(self.provider.block_hash(block.number)? == Some(block.hash)),
+            _ => Ok(false),
+        }
     }
 
     fn missing(
         &self,
         range: RangeInclusive<u64>,
+        head: Option<SealedHeader<P::Header>>,
         boundary: &mut Option<BlockNumHash>,
     ) -> ProviderResult<Vec<(BlockNumHash, B256)>> {
         let mut expected = *range.end();
         let start = *range.start();
-        let headers = self.provider.sealed_headers_range(range)?;
-        let mut candidates = Vec::with_capacity(headers.len());
-        let mut headers = headers.into_iter().rev();
+        let headers = match &head {
+            Some(_) if start == expected => Vec::new(),
+            Some(head) => {
+                let headers = self.provider.sealed_headers_range(start..expected)?;
+                // The in-memory head and the range are separate snapshots.
+                if headers.last().is_some_and(|header| header.hash() != head.parent_hash()) {
+                    return Err(ConsistentViewError::Reorged { block: head.hash() }.into());
+                }
+                headers
+            }
+            None => self.provider.sealed_headers_range(range)?,
+        };
+        let mut candidates = Vec::with_capacity(headers.len() + usize::from(head.is_some()));
+        let mut headers = head.into_iter().chain(headers.into_iter().rev());
         loop {
             let header = headers
                 .next()

@@ -1,6 +1,7 @@
 use super::*;
 use alloy_consensus::Header;
 use alloy_primitives::Bytes;
+use reth_chainspec::ChainInfo;
 use reth_concurrency::_async::{spawn, time::timeout};
 use reth_eth_wire_types::BlockAccessLists;
 use reth_network_p2p::{
@@ -13,7 +14,7 @@ use reth_network_peers::{PeerId, WithPeerId};
 use reth_provider::{
     providers::RocksDBProvider, test_utils::MockEthProvider, InMemoryBalStore, RocksDBBalStore,
 };
-use reth_storage_api::{errors::db::DatabaseError, BalStore};
+use reth_storage_api::{errors::db::DatabaseError, BalStore, BlockHashReader, HeaderProvider};
 use std::{
     future::Future,
     pin::Pin,
@@ -155,10 +156,40 @@ async fn fills_and_persists_only_missing_bals_in_window() {
     assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
     let excluded = hashes(&backfill.provider, [8])[0];
+    // A covered head can be checked with its identity even if header reads are unavailable.
+    backfill.provider.headers.lock().clear();
+    backfill
+        .provider
+        .set_next_chain_info(ChainInfo { best_number: head.number, best_hash: head.hash });
+    backfill.backfill().await.unwrap();
+    assert_eq!(backfill.covered_head, Some(head));
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
     drop(backfill);
     let reopened = RocksDBBalStore::new(open());
     assert_eq!(reopened.get_by_hashes(&expected).unwrap(), vec![Some(raw().into_raw()); 3]);
     assert_eq!(reopened.get_by_hash(excluded).unwrap(), None);
+}
+
+#[reth_concurrency::test]
+fn rejects_a_header_range_from_a_different_fork() {
+    let (backfill, _) = setup(3, 3, 3, InMemoryBalStore::default());
+    let head = backfill.provider.sealed_header(3).unwrap().unwrap();
+    let old_hash = head.hash();
+    backfill.provider.headers.lock().retain(|_, header| header.number < 2);
+    append_headers(&backfill.provider, 2..=3, 2);
+
+    let mut boundary = None;
+    let err = backfill.missing(0..=3, Some(head), &mut boundary).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ProviderError::ConsistentView(err)
+                if **err == ConsistentViewError::Reorged { block: old_hash }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(boundary, None);
 }
 
 #[reth_concurrency::test]
