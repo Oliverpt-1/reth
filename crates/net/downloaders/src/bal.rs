@@ -3,7 +3,7 @@
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
-use futures::{stream, StreamExt};
+use futures::{future, stream, StreamExt, TryStreamExt};
 use reth_concurrency::_async::time::sleep;
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_p2p::block_access_lists::client::BlockAccessListsClient;
@@ -27,6 +27,8 @@ pub struct BalBackfill<P, C> {
     distance: u64,
     /// Canonical head of the last pass that filled its entire window.
     covered_head: Option<BlockNumHash>,
+    /// First header without a BAL commitment encountered when scanning backwards.
+    activation_boundary: Option<BlockNumHash>,
     /// A failed write may have left BALs visible in the store's pending buffer.
     retry_flush: bool,
     metrics: BalBackfillMetrics,
@@ -45,6 +47,7 @@ where
             client,
             distance,
             covered_head: None,
+            activation_boundary: None,
             retry_flush: false,
             metrics: Default::default(),
         }
@@ -72,6 +75,7 @@ where
         let Some(head) = self.provider.sealed_header_by_hash(tip.best_hash)? else { return Ok(()) };
         if head.block_access_list_hash().is_none() {
             self.covered_head = None;
+            self.activation_boundary = Some(head.num_hash());
             return Ok(());
         }
         if self.covered_head == Some(head.num_hash()) {
@@ -90,33 +94,37 @@ where
             }
         }
 
+        let mut boundary = self.activation_boundary;
+        if let Some(cached) = boundary &&
+            cached.number >= start
+        {
+            if cached.number < head.number() &&
+                self.provider.block_hash(cached.number)? == Some(cached.hash)
+            {
+                start = cached.number + 1;
+            } else {
+                boundary = None;
+            }
+        }
+
         let mut upper = Some(head.number());
-        let mut complete = true;
         let batches = iter::from_fn(|| {
             let end = upper?;
             let lower = end.saturating_sub(BATCH_SIZE - 1).max(start);
-            upper = (lower > start).then(|| lower - 1);
-            let result = self.missing(lower..=end);
-            if let Ok((_, boundary)) = &result &&
-                *boundary
-            {
-                upper = None;
-            }
+            let result = self.missing(lower..=end, &mut boundary);
+            upper = (lower > start && boundary.is_none_or(|block| block.number < lower))
+                .then(|| lower - 1);
             Some(result)
         });
 
-        let mut downloads = stream::iter(batches)
-            .map(|batch| async {
-                let (missing, _) = batch?;
-                self.download(missing).await
-            })
-            .buffer_unordered(MAX_IN_FLIGHT);
-        while let Some(result) = downloads.next().await {
-            complete &= result?;
-        }
-        drop(downloads);
+        let complete = stream::iter(batches)
+            .map(|batch| async { self.download(batch?).await })
+            .buffer_unordered(MAX_IN_FLIGHT)
+            .try_fold(true, |complete, filled| future::ready(Ok(complete && filled)))
+            .await;
+        self.activation_boundary = boundary;
 
-        if complete && self.provider.block_hash(head.number())? == Some(head.hash()) {
+        if complete? && self.provider.block_hash(head.number())? == Some(head.hash()) {
             self.covered_head = Some(head.num_hash());
         }
         Ok(())
@@ -125,12 +133,12 @@ where
     fn missing(
         &self,
         range: RangeInclusive<u64>,
-    ) -> ProviderResult<(Vec<(BlockNumHash, B256)>, bool)> {
+        boundary: &mut Option<BlockNumHash>,
+    ) -> ProviderResult<Vec<(BlockNumHash, B256)>> {
         let mut expected = *range.end();
         let start = *range.start();
         let headers = self.provider.sealed_headers_range(range)?;
         let mut candidates = Vec::with_capacity(headers.len());
-        let mut boundary = false;
         let mut headers = headers.into_iter().rev();
         loop {
             let header = headers
@@ -138,7 +146,7 @@ where
                 .filter(|header| header.number() == expected)
                 .ok_or_else(|| ProviderError::HeaderNotFound(expected.into()))?;
             let Some(commitment) = header.block_access_list_hash() else {
-                boundary = true;
+                *boundary = Some(header.num_hash());
                 break;
             };
             candidates.push((header.num_hash(), commitment));
@@ -148,7 +156,7 @@ where
             expected -= 1;
         }
         if candidates.is_empty() {
-            return Ok((candidates, boundary));
+            return Ok(candidates);
         }
 
         if self.retry_flush {
@@ -159,7 +167,7 @@ where
         let mut stored = self.store.get_by_hashes(&hashes)?.into_iter();
         candidates.retain(|_| stored.next().flatten().is_none());
         self.metrics.skipped.increment((hashes.len() - candidates.len()) as u64);
-        Ok((candidates, boundary))
+        Ok(candidates)
     }
 
     async fn download(&self, candidates: Vec<(BlockNumHash, B256)>) -> ProviderResult<bool> {

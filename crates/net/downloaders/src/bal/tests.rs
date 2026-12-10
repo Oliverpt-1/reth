@@ -67,8 +67,18 @@ fn setup(
     store: impl BalStore,
 ) -> (BalBackfill<MockEthProvider, Client>, mpsc::UnboundedReceiver<Request>) {
     let provider = MockEthProvider::default();
-    let mut parent_hash = B256::ZERO;
-    for number in 0..=tip {
+    append_headers(&provider, 0..=tip, activation);
+    let (requests, rx) = mpsc::unbounded_channel();
+    let client = Client { requests, penalties: Arc::default() };
+    (BalBackfill::new(provider, BalStoreHandle::new(store), client, distance), rx)
+}
+
+fn append_headers(provider: &MockEthProvider, range: RangeInclusive<u64>, activation: u64) {
+    let mut parent_hash = range
+        .start()
+        .checked_sub(1)
+        .map_or(B256::ZERO, |parent| provider.block_hash(parent).unwrap().unwrap());
+    for number in range {
         let header = Header {
             number,
             parent_hash,
@@ -78,9 +88,6 @@ fn setup(
         parent_hash = header.hash_slow();
         provider.add_header(parent_hash, header);
     }
-    let (requests, rx) = mpsc::unbounded_channel();
-    let client = Client { requests, penalties: Arc::default() };
-    (BalBackfill::new(provider, BalStoreHandle::new(store), client, distance), rx)
 }
 
 fn raw() -> RawBal {
@@ -158,6 +165,7 @@ async fn fills_and_persists_only_missing_bals_in_window() {
 async fn stops_before_activation_even_across_batches() {
     let (backfill, mut rx) = setup(40, 21, 40, InMemoryBalStore::default());
     let expected = hashes(&backfill.provider, (21..=40).rev());
+    let boundary = backfill.provider.sealed_header(20).unwrap().unwrap().num_hash();
     let task = spawn(run_pass(backfill));
     let (requested, tx) = request(&mut rx).await;
     assert_eq!(requested, expected[..16]);
@@ -165,9 +173,73 @@ async fn stops_before_activation_even_across_batches() {
     let (requested, tx) = request(&mut rx).await;
     assert_eq!(requested, expected[16..]);
     reply(tx, vec![Some(raw().into_raw()); 4]);
-    let (_backfill, result) = task.await.unwrap();
+    let (backfill, result) = task.await.unwrap();
     result.unwrap();
+    assert_eq!(backfill.activation_boundary, Some(boundary));
     assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+}
+
+#[reth_concurrency::test]
+async fn retains_boundary_across_partial_passes_and_head_advancement() {
+    let (backfill, mut rx) = setup(8, 5, 6, InMemoryBalStore::default());
+    let boundary = backfill.provider.sealed_header(4).unwrap().unwrap().num_hash();
+    let expected = hashes(&backfill.provider, (5..=8).rev());
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, expected);
+    reply(tx, vec![Some(raw().into_raw())]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.covered_head, None);
+    assert_eq!(backfill.activation_boundary, Some(boundary));
+
+    append_headers(&backfill.provider, 9..=9, 5);
+    let expected = hashes(&backfill.provider, [9, 7, 6, 5]);
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, expected);
+    tx.send(Err(RequestError::UnsupportedCapability)).unwrap();
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.activation_boundary, Some(boundary));
+
+    append_headers(&backfill.provider, 10..=11, 5);
+    // An unavailable old header is irrelevant once the window advances beyond it.
+    backfill.provider.headers.lock().remove(&boundary.hash);
+    let expected = hashes(&backfill.provider, [11, 10, 9, 7, 6, 5]);
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, expected);
+    reply(tx, vec![Some(raw().into_raw()); expected.len()]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.activation_boundary, Some(boundary));
+    assert!(backfill.covered_head.is_some());
+}
+
+#[reth_concurrency::test]
+async fn rediscovers_boundary_after_activation_reorg() {
+    let (backfill, mut rx) = setup(8, 5, 8, InMemoryBalStore::default());
+    let old_boundary = backfill.provider.sealed_header(4).unwrap().unwrap().num_hash();
+    let task = spawn(run_pass(backfill));
+    let (_, tx) = request(&mut rx).await;
+    tx.send(Err(RequestError::UnsupportedCapability)).unwrap();
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.activation_boundary, Some(old_boundary));
+
+    backfill.provider.headers.lock().retain(|_, header| header.number < 4);
+    append_headers(&backfill.provider, 4..=8, 4);
+    let new_boundary = backfill.provider.sealed_header(3).unwrap().unwrap().num_hash();
+    let expected = hashes(&backfill.provider, (4..=8).rev());
+    let task = spawn(run_pass(backfill));
+    let (requested, tx) = request(&mut rx).await;
+    assert_eq!(requested, expected);
+    reply(tx, vec![Some(raw().into_raw()); expected.len()]);
+    let (backfill, result) = task.await.unwrap();
+    result.unwrap();
+    assert_eq!(backfill.activation_boundary, Some(new_boundary));
+    assert!(backfill.covered_head.is_some());
 }
 
 #[reth_concurrency::test]
